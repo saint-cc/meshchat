@@ -64,7 +64,7 @@ RELAY_AUTH_HOSTS_RAW = os.environ.get("RELAY_AUTH_HOSTS", "")
 # Protocol version — informational only for now, surfaced in sig:relay_info
 # so client/server version drift shows up in both logs. Not enforced yet;
 # room to add real backwards-compat handling once this is actually needed.
-PROTOCOL_VERSION = os.environ.get("PROTOCOL_VERSION", "0.8.0")
+PROTOCOL_VERSION = os.environ.get("PROTOCOL_VERSION", "0.9.0")
 
 # Connection limits
 MAX_CONNECTIONS        = int(os.environ.get("MAX_CONNECTIONS",        100))   # total WS sessions
@@ -648,6 +648,10 @@ ip_byte_limiters: dict = {}      # ip key → byte RateLimiter shared across all
 push_last: dict = {}             # to_id → monotonic time of the last push scheduled for that recipient (cooldown)
 push_tasks: set = set()          # in-flight/queued push tasks — bounded by PUSH_MAX_QUEUE, held so they aren't garbage-collected
 bg_tasks: set = set()            # fire-and-forget closes — held so they aren't garbage-collected
+
+# Highest socket_count() since the last STATS line. A client that connects and
+# leaves between two dumps would otherwise never show up in the numbers.
+socket_peak = 0
 
 stats = {
     "bytes_in":  0, "bytes_out": 0,
@@ -2988,18 +2992,32 @@ async def registry_flush_loop():
 #   STATS
 # ══════════════════════════════════════════
 
+# The periodic lines are read by tools as well as people, so keep them regular:
+# `key=value` or `key=value/limit`, no spaces inside a value, byte counts as
+# plain integers. Counters are totals since start (`up` going backwards means a
+# restart); gauges are the value now, except sockets_peak.
 async def log_stats():
+    global socket_peak
+    started = time.monotonic()
     while True:
         await asyncio.sleep(STATS_INTERVAL)
-        log.info("STATS      sockets=%d  push_queue=%d  push_last=%d  buf_recipients=%d  push_identities=%d",
-                 socket_count(), len(push_tasks), len(push_last),
-                 buf_recipient_count.count(), push_identity_count.count())
+        sockets = socket_count()
+        peak = max(socket_peak, sockets)
+        socket_peak = sockets   # the next window starts from what is open now
+        log.info("STATS      sockets=%d/%d  sockets_peak=%d  push_queue=%d/%d  push_last=%d  "
+                 "buf_recipients=%d/%d  push_identities=%d/%d  up=%d  ver=%s  auth=%s",
+                 sockets, MAX_CONNECTIONS, peak, len(push_tasks), PUSH_MAX_QUEUE, len(push_last),
+                 buf_recipient_count.count(), MAX_BUF_RECIPIENTS,
+                 push_identity_count.count(), MAX_PUSH_IDENTITIES,
+                 time.monotonic() - started, "".join(PROTOCOL_VERSION.split()),
+                 "ok" if AUTH_HOSTS else "unconfigured")
         log.info("BUFFER     fair_evicted=%d  reserved_full=%d  size_rejected=%d",
                  stats["buf_fair_evicted"], stats["buf_reserved_full"], stats["buf_size_rejected"])
-        log.info("REGISTRY   mode=%s  known=%d  grace=%s  probation=%d/%d  stored=%d  kept_first=%d  oversize=%d  ip_limited=%d  "
+        log.info("REGISTRY   mode=%s  known=%d/%d  grace=%s  grace_left=%d  probation=%d/%d  stored=%d  kept_first=%d  oversize=%d  ip_limited=%d  "
                  "endpoint_cap=%d  evicted=%d  promoted=%d  auth_ip_rejected=%d  auth_known_lane=%d",
-                 known_registry.mode, known_registry.size(),
-                 ("open %ds" % (known_registry.grace_until - time.time())) if known_registry.in_grace() else "closed",
+                 known_registry.mode, known_registry.size(), REGISTRY_MAX_IDENTITIES,
+                 "open" if known_registry.in_grace() else "closed",
+                 max(0, known_registry.grace_until - time.time()),
                  len(probation_pool), MAX_PROBATION_RECIPIENTS,
                  stats["probation_stored"], stats["probation_kept_first"], stats["probation_oversize"],
                  stats["probation_ip_limited"], stats["probation_endpoint_cap"], stats["probation_evicted"],
@@ -3012,12 +3030,12 @@ async def log_stats():
                  stats["frame_rejected"], stats["binary_rejected"], stats["malformed"],
                  stats["strike_closed"], stats["session_cap_evicted"], stats["send_timeout"],
                  stats["push_cooldown"], stats["push_dropped"])
-        log.info("STATS      keys=%d  sessions=%d  in=%s(%d msgs)  out=%s(%d msgs)  "
+        log.info("TRAFFIC    keys=%d  sessions=%d  in_bytes=%d  in_msgs=%d  out_bytes=%d  out_msgs=%d  "
                  "buf_in=%d  buf_out=%d  buf_cap_rejected=%d  buf_endpoint_cap_rejected=%d  buf_rate_rejected=%d  auth_admission_rejected=%d  "
                  "push_sent=%d  push_failed=%d  push_pruned=%d",
                  unique_keys(), session_count(),
-                 fmt_bytes(stats["bytes_in"]),  stats["msgs_in"],
-                 fmt_bytes(stats["bytes_out"]), stats["msgs_out"],
+                 stats["bytes_in"],  stats["msgs_in"],
+                 stats["bytes_out"], stats["msgs_out"],
                  stats["buf_in"], stats["buf_out"], stats["buf_cap_rejected"], stats["buf_endpoint_cap_rejected"],
                  stats["buf_rate_rejected"], stats["auth_admission_rejected"],
                  stats["push_sent"], stats["push_failed"], stats["push_pruned"])
@@ -3198,6 +3216,8 @@ async def handler(ws):
 
     st = SockState(ws, addr, ipk)
     sock_state[ws] = st
+    global socket_peak
+    socket_peak = max(socket_peak, socket_count())
     ip_conns[ipk] = ip_conns.get(ipk, 0) + 1
 
     # Shared across every socket this address currently has open — without

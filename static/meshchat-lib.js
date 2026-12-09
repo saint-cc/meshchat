@@ -734,6 +734,8 @@ const R1_INFO_TAG   = Object.freeze({ i2r: "MeshChat-R1-v1/tag/i2r",   r2i: "Mes
 const R1_AAD_LABEL  = "meshchat-chain-v1";
 const R1_TAG_BYTES  = 6;
 const R1_INDEX_MAX  = 0x7fffffff;
+const R2_AAD_LABEL  = "meshchat-chain-v2";   // generation-1 blobs (the R2 header also binds dh and pn)
+const R2_DH_B64_LEN = 43;                    // a 32-byte X25519 key in unpadded base64url
 
 // aux + both chains' keys, from one root. Plain byte arrays; the caller decides what to keep.
 async function deriveChainGen(rootBytes) {
@@ -769,22 +771,39 @@ async function chainTag(tkBytes, i) {
 
 // AAD of a chain blob: the envelope binding (type/from/to — see envelopeAad) plus
 // the header's generation and position, so none of them can be changed in transit.
-function chainAad(type, from, to, g, i) {
+function chainAad(type, from, to, g, i, dh, pn) {
   for (const [name, v] of [["type", type], ["from", from], ["to", to]]) {
     if (typeof v !== "string" || !v) throw new Error(`chainAad: bad ${name}`);
   }
   if ((g !== 0 && g !== 1) || !chainIndexOk(i)) throw new Error("chainAad: bad header");
-  return new TextEncoder().encode(JSON.stringify([R1_AAD_LABEL, type, from, to, g, i]));
+  if (g === 0) return new TextEncoder().encode(JSON.stringify([R1_AAD_LABEL, type, from, to, g, i]));
+  // generation 1 (R2): the ratchet key and the previous chain's length are bound too — a relay
+  // that swaps `dh` would otherwise steer the receiver into a DH step with a key of its choosing
+  if (typeof dh !== "string" || dh.length !== R2_DH_B64_LEN || !chainIndexOk(pn)) throw new Error("chainAad: bad ratchet header");
+  return new TextEncoder().encode(JSON.stringify([R2_AAD_LABEL, type, from, to, g, i, dh, pn]));
 }
 
 // The header as it must look on the wire, or null. Strict: nothing extra, exact shapes.
+//   generation 0 (RK0, symmetric chain only):   { g:0, i, t }
+//   generation 1 (RK1, R2 double ratchet):      { g:1, i, t, dh, pn }
+//     dh  the sender's CURRENT ratchet public key (X25519, 32 bytes, base64url) — changes whenever the
+//         sender starts a new chain, which is what tells the receiver to take a DH step
+//     pn  how many messages the sender's PREVIOUS chain had (the receiver keeps keys for the ones it
+//         has not seen yet before it moves on)
 function parseChainHeader(h) {
   if (!h || typeof h !== "object" || Array.isArray(h)) return null;
   const keys = Object.keys(h);
-  if (keys.length !== 3 || !("g" in h) || !("i" in h) || !("t" in h)) return null;
+  if (!("g" in h) || !("i" in h) || !("t" in h)) return null;
   if ((h.g !== 0 && h.g !== 1) || !chainIndexOk(h.i)) return null;
   if (typeof h.t !== "string" || h.t.length !== Math.ceil(R1_TAG_BYTES * 4 / 3) || !/^[A-Za-z0-9_-]+$/.test(h.t)) return null;
-  return { g: h.g, i: h.i, t: h.t };
+  if (h.g === 0) return keys.length === 3 ? { g: 0, i: h.i, t: h.t } : null;
+  if (keys.length !== 5 || !("dh" in h) || !("pn" in h)) return null;
+  if (typeof h.dh !== "string" || h.dh.length !== R2_DH_B64_LEN || !/^[A-Za-z0-9_-]+$/.test(h.dh)) return null;
+  if (!chainIndexOk(h.pn)) return null;
+  let canon = false;
+  try { canon = b64e(base64ToRaw(h.dh)) === h.dh; } catch (e) {}
+  if (!canon) return null;   // one public key must have exactly one spelling: dh is compared as a string
+  return { g: 1, i: h.i, t: h.t, dh: h.dh, pn: h.pn };
 }
 
 // v:3 = chain message. A chain blob is always bound (it has no unbound form).
@@ -793,13 +812,73 @@ async function encryptChainMessage(mkBytes, payload, hdr, aad) {
   const iv     = crypto.getRandomValues(new Uint8Array(12));
   const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, key,
     new TextEncoder().encode(JSON.stringify(payload)));
-  return { v: 3, h: { g: hdr.g, i: hdr.i, t: hdr.t }, iv: b64e(iv), data: b64e(new Uint8Array(cipher)) };
+  const h = hdr.g === 1 ? { g: 1, i: hdr.i, t: hdr.t, dh: hdr.dh, pn: hdr.pn } : { g: hdr.g, i: hdr.i, t: hdr.t };
+  return { v: 3, h, iv: b64e(iv), data: b64e(new Uint8Array(cipher)) };
 }
 async function decryptChainMessage(mkBytes, blob, aad) {
   if (!blob || blob.v !== 3) throw new Error("not a chain blob");
   const key   = await importEncKey(mkBytes);
   const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: toBytes(blob.iv, 12), additionalData: aad }, key, toBytes(blob.data));
   return JSON.parse(new TextDecoder().decode(plain));
+}
+
+/* ══════════════════════════════════════════
+   R2 — DH RATCHET (0.9.0), pure primitives (see X4DH.md)
+   Generation 1 (RK1) is a Double Ratchet on top of R1's symmetric chains. Generation 0
+   (RK0) stays exactly the R1 symmetric-only construction — it is the short-lived bridge
+   until RK1 exists, and has no DH step.
+
+   From the gen-1 root:
+     aux          static AES key, self-backup traffic only (unchanged from R1)
+     rr           the ROOT-RATCHET key (starts as a root-derived value, then evolves)
+     tk.i2r/r2i   the tag key of the FIRST chain in each direction
+   and then the root is deleted, as in R1.
+
+   A DH STEP starts a new chain in one direction. The sender makes a fresh X25519 pair, and
+     (rr', ck, ntk) = HKDF(salt = rr, ikm = DH(fresh priv, peer's latest ratchet pub), 96 bytes)
+   rr' replaces rr, ck is the new chain's first chain key, ntk is the TAG KEY OF THE CHAIN AFTER
+   THIS ONE in the same direction. The receiver runs the identical step with the roles of the keys
+   swapped, so both sides arrive at the same (rr', ck, ntk).
+
+   Why ntk matters: a chain's tag key is known to both ends one step BEFORE the chain exists (it
+   came out of the previous step in that direction — or from the root, for the first). So a packet
+   that opens a new chain can be recognised by its tag alone, before any DH is computed: a forged
+   packet (no tag key) costs one HMAC, never a DH or KDF run. Only a tag match leads to a step.
+
+   Alternation: a side steps only after it has RECEIVED a new chain from the other (never twice
+   in a row), so the receiver only ever sees "same chain", "the next chain" or a late packet from
+   an older chain. The initiator opens the first chain the moment the ack lands (it knows the
+   responder's first ratchet key — the ack's ephemeral). The responder holds that ephemeral as its
+   first ratchet key and has no send chain until it has heard from the initiator.
+
+   Header { g:1, i, t, dh, pn } — see parseChainHeader. Everything in it is bound into the AES-GCM
+   AAD (chainAad) and covered by the envelope signature.
+
+   NOT post-quantum: the DH steps are X25519. Recorded traffic keeps the ML-KEM protection of RK1,
+   but healing after a state compromise is classical until the sparse ML-KEM step (R3). */
+const R2_INFO = Object.freeze({
+  rr:   "MeshChat-R2-v1/root-ratchet",
+  tag:  Object.freeze({ i2r: "MeshChat-R2-v1/tag0/i2r", r2i: "MeshChat-R2-v1/tag0/r2i" }),
+  step: "MeshChat-R2-v1/dh-step",
+});
+
+// The gen-1 equivalent of deriveChainGen: aux, the root-ratchet key and the first tag keys.
+// There are no chain keys here — the first chain of each direction comes out of a DH step.
+async function deriveRatchetGen1(rootBytes) {
+  const z = new Uint8Array(32);
+  const [aux, rr, ti, tr] = await Promise.all([
+    hkdfBits(z, rootBytes, X4DH_INFO_WIRE),
+    hkdfBits(z, rootBytes, R2_INFO.rr),
+    hkdfBits(z, rootBytes, R2_INFO.tag.i2r), hkdfBits(z, rootBytes, R2_INFO.tag.r2i),
+  ]);
+  return { aux, rr, tk: { i2r: ti, r2i: tr } };
+}
+
+// One DH step's key schedule: (rr, dhOut) -> the next root-ratchet key, the new chain's first
+// chain key, and the tag key of the chain after it. dhOut is the raw X25519 output.
+async function ratchetKdf(rrBytes, dhOut) {
+  const out = await hkdfBits(rrBytes, dhOut, R2_INFO.step, 768);
+  return { rr: out.slice(0, 32), ck: out.slice(32, 64), ntk: out.slice(64, 96) };
 }
 // One-shot restore-push wrap key (meshchat.js's restore-token work, step
 // 4) — HKDF over a single ephemeral-to-ephemeral X25519 DH output, its own

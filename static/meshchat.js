@@ -13,7 +13,7 @@
 
    Load order: meshchat-lib.js → meshchat-gui.js → meshchat.js → statemachine.js
 ═══════════════════════════════════════════════════════════════ */
-const CLIENT_VERSION = "0.8.0";
+const CLIENT_VERSION = "0.9.0";
 
 const POLL_INTERVAL_MS        	= 30_000;			// base interval between presence polls
 const POLL_JITTER_MS          	= 10_000;			// ± random jitter added to poll interval
@@ -459,7 +459,7 @@ async function sealEnvelope(type, from, to, key, payload) {
 // AND the header's generation and position (lib: chainAad). The signature covers the whole
 // blob, header included. mk is zeroed here — a message key is used exactly once.
 async function sealChainEnvelope(type, from, to, mk, hdr, payload) {
-  const blob = await encryptChainMessage(mk, payload, hdr, chainAad(type, from, to, hdr.g, hdr.i));
+  const blob = await encryptChainMessage(mk, payload, hdr, chainAad(type, from, to, hdr.g, hdr.i, hdr.dh, hdr.pn));
   mk.fill(0);
   return { type, from, to, blob, sig: signEnvelope(type, from, to, blob) };
 }
@@ -1253,8 +1253,11 @@ function resolveDeviceTargets(contactId) {
        the old identity-level static key for any device that has one.
        Was a static key per session. Since 0.8.0 (R1) the session root seeds
        two symmetric CHAIN ratchets (one per direction) and every message
-       gets its own one-time key — see "session key material" below. The
-       DH and KEM ratchet steps (R2/R3) are later, separate work.
+       gets its own one-time key — see "session key material" below. Since
+       0.9.0 (R2) generation 1 (RK1) is a full double ratchet: a DH step
+       starts a new chain whenever the direction of conversation turns — see
+       "generation 1 = double ratchet". Generation 0 (RK0) stays symmetric-only.
+       The sparse ML-KEM step (R3) is later, separate work.
        As of 6.0.0 there is NO fallback: a device with no session yet
        receives nothing until one exists (hello -> bootstrap; sendContent
        holds the message meanwhile — see HELD OUTBOX). It used to degrade
@@ -1363,6 +1366,7 @@ async function loadX4DHSessions() {
       mlog.warn(`STORAGE    R1: ${mig.converted} session(s) converted to chain ratchets (raw roots deleted)${mig.dropped ? `, ${mig.dropped} unusable one(s) dropped` : ""}`);
       await saveX4DHSessions();
     }
+    if (mig.r2Cutover) mlog.warn(`STORAGE    R2: ${mig.r2Cutover} RK1 session(s) from before the DH ratchet dropped (hard cutover) — they are re-established by the ordinary propose/HELLO path`);
     mlog.debug(`STORAGE    X4DH sessions loaded: ${Object.keys(state.x4dhSessions).length} contact(s)`);
   } catch(e) {
     mlog.warn(`STORAGE    X4DH session load failed: ${e.message}`);
@@ -1540,7 +1544,7 @@ async function storeX4DHSessionRK0(contactId, theirDeviceId, sessionEpoch, rk0By
 // responder provably has it), "rk0" for the responder (it has no proof yet
 // that the initiator received the ack — it keeps sending under RK0, which
 // the initiator certainly holds, until a message arrives under RK1).
-async function upgradeX4DHSessionToRK1(contactId, theirDeviceId, sessionEpoch, rk1Bytes, sendStage = "rk1") {
+async function upgradeX4DHSessionToRK1(contactId, theirDeviceId, sessionEpoch, rk1Bytes, sendStage = "rk1", ratchetInit = null) {
   const existing = getX4DHSession(contactId, theirDeviceId);
   if (!existing || existing.sessionEpoch !== sessionEpoch) {
     mlog.warn(`X4DH       stale upgrade attempt — no matching rk0 session, dropped  ${pid(contactId, { deviceId: theirDeviceId })}  epoch=${pid(sessionEpoch)}`);
@@ -1550,8 +1554,16 @@ async function upgradeX4DHSessionToRK1(contactId, theirDeviceId, sessionEpoch, r
   // usable (decrypt always; send too while sendStage is "rk0"). RK1's chains come from the
   // new root, and then NO raw root is kept: a stored session must not be able to re-derive
   // keys that were already used and deleted.
+  // R2: gen 1 is a double ratchet. ratchetInit carries the handshake's ephemeral — the
+  // initiator passes { theirPub } (the ack's ekPub: its first chain opens at once), the
+  // responder { ourPriv, ourPub } (its ack ephemeral becomes its first ratchet key).
   if (existing.stage === "rk0") await ensureGen(existing, 0);
-  const G1 = await buildGen(rk1Bytes, !!existing.initiator);
+  let G1;
+  try { G1 = await buildRatchetGen(rk1Bytes, !!existing.initiator, ratchetInit); }
+  catch (e) {
+    mlog.warn(`X4DH       RK1 ratchet could not be initialised (${e.message}) — upgrade dropped  ${pid(contactId, { deviceId: theirDeviceId })}  epoch=${pid(sessionEpoch)}`);
+    return false;
+  }
   if (getX4DHSession(contactId, theirDeviceId) !== existing || existing.sessionEpoch !== sessionEpoch) {   // replaced while we awaited
     mlog.warn(`X4DH       stale upgrade attempt — session replaced during the upgrade, dropped  ${pid(contactId, { deviceId: theirDeviceId })}  epoch=${pid(sessionEpoch)}`);
     return false;
@@ -1681,11 +1693,80 @@ async function buildGen(rootBytes, weAreInitiator) {
   return G;
 }
 
-// A stored generation that is not the shape buildGen makes is unusable — see loadX4DHSessions.
-function genShapeOk(G) {
+/* ── generation 1 = double ratchet (R2, 0.9.0) ──
+   Gen 1 differs from gen 0 in what it stores. Besides aux it holds, per direction, a chain
+   that may not exist yet, and the DH-ratchet state:
+     s: { k, n, tk, ntk }            SEND chain. k/tk are null until the first chain of this
+                                     direction opens. ntk = the tag key the NEXT chain we open
+                                     will carry (it came out of the previous step, or the root).
+     r: { dh, k, n, tk, ntk,         RECEIVE chain. dh = the peer's ratchet public key this chain
+          sk, seen, old }            belongs to (null before its first chain). ntk = the tag key the
+                                     peer's NEXT chain will carry — it recognises a new chain by
+                                     tag alone, before any DH is computed.
+                                     sk   = skipped message keys [[i, mk, ts, dh], ...]
+                                     seen = consumed positions [[i, iv, dh], ...]
+                                     old  = [[dh, tk], ...] the last R2_OLD_CHAINS_KEEP finished
+                                            chains' tag keys: late packets, and a REWOUND peer re-using
+                                            an old chain, stay recognisable (a strike, not silence)
+     dr: { rr, ours: {priv, pub},    root-ratchet key; our current ratchet key pair (priv is null once
+           theirPub, pn,             it has been spent on a receive step — a send step is then owed);
+           sSteps, rSteps }          the peer's latest ratchet public key; the length of our previous
+                                     send chain (goes in the header); step counters (diagnostics)
+   Chain/ratchet mutations all happen under withChainLock, send and receive alike. */
+const R2_OLD_CHAINS_KEEP = 5;
+
+// gen 1 from its root. init is { theirPub } (initiator: the ack's ephemeral — opens our first
+// chain at once) or { ourPriv, ourPub } (responder: the ack ephemeral is our first ratchet key,
+// and we have no send chain until the initiator's first chain arrives).
+async function buildRatchetGen(rootBytes, weAreInitiator, init) {
+  if (!init) throw new Error("no ratchet init");
+  const d  = await deriveRatchetGen1(rootBytes);
+  const sd = weAreInitiator ? "i2r" : "r2i", rd = weAreInitiator ? "r2i" : "i2r";
+  const G = {
+    aux: rawToBase64(d.aux),
+    s:  { k: null, n: 0, tk: null, ntk: rawToBase64(d.tk[sd]) },
+    r:  { dh: null, k: null, n: 0, tk: null, ntk: rawToBase64(d.tk[rd]), sk: [], seen: [], old: [] },
+    dr: { rr: rawToBase64(d.rr), ours: null, theirPub: null, pn: 0, sSteps: 0, rSteps: 0 },
+  };
+  try {
+    if (weAreInitiator) {
+      if (!(init.theirPub instanceof Uint8Array) || init.theirPub.length !== 32) throw new Error("bad peer ratchet key");
+      const fresh = generateX25519Ephemeral();
+      const dhOut = x25519.getSharedSecret(fresh.priv, init.theirPub);   // throws on a low-order key
+      const kd = await ratchetKdf(d.rr, dhOut);
+      G.s  = { k: rawToBase64(kd.ck), n: 0, tk: G.s.ntk, ntk: rawToBase64(kd.ntk) };
+      G.dr.rr       = rawToBase64(kd.rr);
+      G.dr.ours     = { priv: rawToBase64(fresh.priv), pub: rawToBase64(fresh.pub) };
+      G.dr.theirPub = rawToBase64(init.theirPub);
+      G.dr.sSteps   = 1;
+      dhOut.fill(0); fresh.priv.fill(0); kd.rr.fill(0); kd.ck.fill(0); kd.ntk.fill(0);
+    } else {
+      if (!(init.ourPriv instanceof Uint8Array) || !(init.ourPub instanceof Uint8Array) || init.ourPriv.length !== 32 || init.ourPub.length !== 32) throw new Error("bad own ratchet key");
+      G.dr.ours = { priv: rawToBase64(init.ourPriv), pub: rawToBase64(init.ourPub) };
+    }
+  } finally {
+    d.aux.fill(0); d.rr.fill(0); d.tk.i2r.fill(0); d.tk.r2i.fill(0);
+  }
+  return G;
+}
+
+// A stored generation that is not the shape buildGen / buildRatchetGen makes is unusable —
+// see loadX4DHSessions. Gen 1 must be a ratchet generation (an R1-shaped gen 1 is a hard cutover).
+function genShapeOk(G, g) {
+  if (!isPlainObject(G) || typeof G.aux !== "string") return false;
+  const nullOrStr = (v) => v === null || typeof v === "string";
+  if (g === 1) {
+    const chain = (c, recv) => isPlainObject(c) && nullOrStr(c.k) && nullOrStr(c.tk) && typeof c.ntk === "string" &&
+      Number.isInteger(c.n) && c.n >= 0 &&
+      (!recv || (nullOrStr(c.dh) && Array.isArray(c.sk) && Array.isArray(c.seen) && Array.isArray(c.old)));
+    const dr = G.dr;
+    return isPlainObject(dr) && typeof dr.rr === "string" && Number.isInteger(dr.pn) && dr.pn >= 0 && nullOrStr(dr.theirPub) &&
+      isPlainObject(dr.ours) && typeof dr.ours.pub === "string" && nullOrStr(dr.ours.priv) &&
+      chain(G.s, false) && chain(G.r, true);
+  }
   const chain = (c, recv) => isPlainObject(c) && typeof c.k === "string" && typeof c.tk === "string" &&
     Number.isInteger(c.n) && c.n >= 0 && (!recv || (Array.isArray(c.sk) && Array.isArray(c.seen)));
-  return isPlainObject(G) && typeof G.aux === "string" && chain(G.s, false) && chain(G.r, true);
+  return !G.dr && chain(G.s, false) && chain(G.r, true);
 }
 
 const x4dhCurGen  = (s) => s.stage === "rk1" ? 1 : 0;
@@ -1808,6 +1889,7 @@ async function takeSendKey(contactId, theirDeviceId) {
     const g = x4dhSendGen(s);
     const G = await ensureGen(s, g);
     if (!G) return null;
+    if (G.dr) return takeRatchetSendKey(contactId, theirDeviceId, G);   // generation 1: double ratchet (R2)
     const i = G.s.n;
     if (!chainIndexOk(i)) return null;
     const { mk, next } = await chainStep(base64ToRaw(G.s.k));
@@ -1816,6 +1898,44 @@ async function takeSendKey(contactId, theirDeviceId) {
     next.fill(0);
     return { mk, hdr: { g, i, t } };
   });
+}
+
+/* ── SEND, generation 1 (R2): a DH step when one is owed, then one position ──
+   A send step is owed when we have no send chain yet (the responder before it has heard from the
+   initiator) or when our ratchet key has been spent on a receive step (we received a new chain
+   from the peer since our last send) — the alternation that gives the ratchet its healing.
+   The step: a fresh X25519 pair, DH against the peer's latest ratchet key, KDF to the new chain.
+   All of it is applied to the stored state in one synchronous stretch, so a snapshot of the
+   session never shows half a step. Like the position itself, the step exists only in memory
+   until sendFannedX4DH's awaited save (rule 1): the new private key must not be lost to a reload
+   after a packet carrying its public half has gone out.
+   Returns null when no chain can be opened yet (nothing heard from the peer). */
+async function takeRatchetSendKey(contactId, theirDeviceId, G) {
+  const dr = G.dr;
+  if (G.s.k === null || dr.ours.priv === null) {
+    if (!dr.theirPub) return null;
+    const fresh = generateX25519Ephemeral();
+    let dhOut;
+    try { dhOut = x25519.getSharedSecret(fresh.priv, base64ToRaw(dr.theirPub)); }
+    catch (e) { fresh.priv.fill(0); mlog.warn(`X4DH       R2 send step failed (${e.message})  ${pid(contactId, { deviceId: theirDeviceId })}`); return null; }
+    const kd = await ratchetKdf(base64ToRaw(dr.rr), dhOut);
+    dhOut.fill(0);
+    const pn = G.s.k === null ? 0 : G.s.n;                 // positions the chain we are leaving had
+    G.s = { k: rawToBase64(kd.ck), n: 0, tk: G.s.ntk, ntk: rawToBase64(kd.ntk) };
+    dr.rr   = rawToBase64(kd.rr);
+    dr.ours = { priv: rawToBase64(fresh.priv), pub: rawToBase64(fresh.pub) };
+    dr.pn   = pn;
+    dr.sSteps = (dr.sSteps | 0) + 1;
+    fresh.priv.fill(0); kd.rr.fill(0); kd.ck.fill(0); kd.ntk.fill(0);
+    mlog.info(`X4DH       R2 send step  ${pid(contactId, { deviceId: theirDeviceId })}  new chain #${dr.sSteps}  prev chain had ${pn}  dh=${dr.ours.pub.slice(0, 6)}`);
+  }
+  const i = G.s.n;
+  if (!chainIndexOk(i)) return null;
+  const { mk, next } = await chainStep(base64ToRaw(G.s.k));
+  const t = await chainTag(base64ToRaw(G.s.tk), i);
+  G.s.k = rawToBase64(next); G.s.n = i + 1;   // both fields together, nothing awaited in between
+  next.fill(0);
+  return { mk, hdr: { g: 1, i, t, dh: dr.ours.pub, pn: dr.pn } };
 }
 
 /* ── RECEIVE: one candidate chain ──
@@ -1838,6 +1958,7 @@ function noteSeen(r, i, iv) {
   while (r.seen.length > CHAIN_SEEN_KEEP) r.seen.shift();
 }
 async function tryChainCandidate(G, h, blob, aad, commit) {
+  if (G.dr) return tryRatchetCandidate(G, h, blob, aad, commit);   // generation 1 (R2)
   const r = G.r;
   if ((await chainTag(base64ToRaw(r.tk), h.i)) !== h.t) return { status: "nomatch" };
   pruneSkipped(r);
@@ -1880,6 +2001,140 @@ async function tryChainCandidate(G, h, blob, aad, commit) {
   }
   skipped.forEach(([, mk]) => mk.fill(0));
   return { status: "ok", plain, dirty: !!commit };
+}
+
+/* ── RECEIVE, generation 1 (R2) ──
+   Same result statuses as tryChainCandidate, plus
+     "bad"   the header is internally impossible (a second new chain before we have sent, a previous
+             chain shorter than what we already consumed, a DH that fails): counts as unreadable.
+   Where a packet can belong, tried in this order (each guarded by its TAG, so a packet that is not
+   ours costs one HMAC and nothing else):
+     (a) the chain we are receiving on now      h.dh === r.dh, tag under r.tk
+     (b) a finished chain we still keep         h.dh in r.old, tag under that chain's tk — only skipped
+                                                keys / replays; it can never advance anything
+     (c) the peer's NEXT chain                  tag under r.ntk (known before the chain exists) — the only
+                                                case that runs a DH step, and only after the tag matched
+   commit=false (the envelope signature did not verify) computes on locals and changes nothing, exactly
+   as in R1: a DH step is taken, and the state replaced, only for a verified AND authenticated packet. */
+function trimSkippedR2(r) {
+  const live = new Set([r.dh, ...r.old.map(e => e[0])]);
+  r.sk = r.sk.filter(e => live.has(e[3]));            // a chain we can no longer tag-match has unreachable keys
+  while (r.sk.length > CHAIN_SKIP_KEEP) r.sk.shift();
+}
+function noteSeenR2(r, i, iv, dh) {
+  r.seen.push([i, iv, dh]);
+  while (r.seen.length > CHAIN_SEEN_KEEP) r.seen.shift();
+}
+// From chain key ck at position n, derive forward to position i and open the packet there.
+// Returns { status:"ok", plain, next, skipped:[[pos, mk]] } — the caller owns (and zeroes) the arrays.
+async function openAheadR2(ckB64, n, i, blob, aad) {
+  if (i - n > CHAIN_MAX_FORWARD) return { status: "toofar" };
+  let ck = base64ToRaw(ckB64), cur = n;
+  const skipped = [];                                 // only the newest CHAIN_SKIP_KEEP are worth keeping
+  while (cur < i) {
+    const st = await chainStep(ck);
+    skipped.push([cur, st.mk]);
+    if (skipped.length > CHAIN_SKIP_KEEP) skipped.shift()[1].fill(0);
+    ck.fill(0); ck = st.next; cur++;
+  }
+  const st = await chainStep(ck);
+  ck.fill(0);
+  let plain;
+  try { plain = await decryptChainMessage(st.mk, blob, aad); }
+  catch (e) { skipped.forEach(([, mk]) => mk.fill(0)); st.next.fill(0); return { status: "aead" }; }
+  finally { st.mk.fill(0); }
+  return { status: "ok", plain, next: st.next, skipped };
+}
+// A position of a chain we hold state for that has already been passed: a skipped key, or consumed.
+async function recvLateR2(r, h, blob, aad, commit) {
+  const at = r.sk.findIndex(e => e[3] === h.dh && e[0] === h.i);
+  if (at < 0) {
+    const seen = r.seen.find(e => e[2] === h.dh && e[0] === h.i);
+    return { status: "consumed", replay: !!seen && seen[1] === blob.iv };
+  }
+  const mk = base64ToRaw(r.sk[at][1]);
+  let plain;
+  try { plain = await decryptChainMessage(mk, blob, aad); }
+  catch (e) { return { status: "aead" }; }
+  finally { mk.fill(0); }
+  if (commit) { r.sk.splice(at, 1); noteSeenR2(r, h.i, blob.iv, h.dh); }
+  return { status: "ok", plain, dirty: !!commit };
+}
+async function recvCurrentR2(r, h, blob, aad, commit) {
+  if (h.i < r.n) return recvLateR2(r, h, blob, aad, commit);
+  const o = await openAheadR2(r.k, r.n, h.i, blob, aad);
+  if (o.status !== "ok") return { status: o.status };
+  if (commit) {
+    const now = Date.now();
+    r.k = rawToBase64(o.next); r.n = h.i + 1;
+    for (const [i, mk] of o.skipped) r.sk.push([i, rawToBase64(mk), now, h.dh]);
+    trimSkippedR2(r);
+    noteSeenR2(r, h.i, blob.iv, h.dh);
+  }
+  o.next.fill(0); o.skipped.forEach(([, mk]) => mk.fill(0));
+  return { status: "ok", plain: o.plain, dirty: !!commit };
+}
+async function recvNewChainR2(G, h, blob, aad, commit) {
+  const r = G.r, dr = G.dr;
+  // We owe a send step (our ratchet key is spent): the peer cannot legitimately open yet another chain.
+  if (dr.ours.priv === null) return { status: "bad" };
+  // Keys for whatever the peer sent on its previous chain that we have not seen: positions r.n .. pn-1.
+  const stash = [];
+  if (r.k !== null) {
+    if (h.pn < r.n) return { status: "bad" };
+    if (h.pn - r.n > CHAIN_MAX_FORWARD) return { status: "toofar" };
+    let ck = base64ToRaw(r.k), cur = r.n;
+    while (cur < h.pn) {
+      const st = await chainStep(ck);
+      stash.push([cur, st.mk]);
+      if (stash.length > CHAIN_SKIP_KEEP) stash.shift()[1].fill(0);
+      ck.fill(0); ck = st.next; cur++;
+    }
+    ck.fill(0);
+  }
+  const zeroStash = () => stash.forEach(([, mk]) => mk.fill(0));
+  let dhOut;
+  try { dhOut = x25519.getSharedSecret(base64ToRaw(dr.ours.priv), base64ToRaw(h.dh)); }
+  catch (e) { zeroStash(); return { status: "bad" }; }
+  const kd = await ratchetKdf(base64ToRaw(dr.rr), dhOut);
+  dhOut.fill(0);
+  const o = await openAheadR2(rawToBase64(kd.ck), 0, h.i, blob, aad);
+  kd.ck.fill(0);
+  if (o.status !== "ok") { zeroStash(); kd.rr.fill(0); kd.ntk.fill(0); return { status: o.status }; }
+  if (commit) {
+    const now = Date.now();
+    if (r.dh !== null) {                                  // the chain we are leaving: keep its tag key, and the keys we derived for it
+      r.old.push([r.dh, r.tk]);
+      while (r.old.length > R2_OLD_CHAINS_KEEP) r.old.shift();
+      for (const [i, mk] of stash) r.sk.push([i, rawToBase64(mk), now, r.dh]);
+    }
+    const tk = r.ntk;
+    r.dh = h.dh; r.k = rawToBase64(o.next); r.n = h.i + 1; r.tk = tk; r.ntk = rawToBase64(kd.ntk);
+    for (const [i, mk] of o.skipped) r.sk.push([i, rawToBase64(mk), now, h.dh]);
+    trimSkippedR2(r);
+    noteSeenR2(r, h.i, blob.iv, h.dh);
+    dr.rr       = rawToBase64(kd.rr);
+    dr.theirPub = h.dh;
+    dr.ours     = { priv: null, pub: dr.ours.pub };       // spent: the next send opens a chain with a fresh key
+    dr.rSteps   = (dr.rSteps | 0) + 1;
+  }
+  zeroStash(); kd.rr.fill(0); kd.ntk.fill(0); o.next.fill(0); o.skipped.forEach(([, mk]) => mk.fill(0));
+  return { status: "ok", plain: o.plain, dirty: !!commit, stepped: !!commit };
+}
+async function tryRatchetCandidate(G, h, blob, aad, commit) {
+  const r = G.r;
+  pruneSkipped(r);
+  if (r.dh !== null && h.dh === r.dh) {                                           // (a)
+    if ((await chainTag(base64ToRaw(r.tk), h.i)) !== h.t) return { status: "nomatch" };
+    return recvCurrentR2(r, h, blob, aad, commit);
+  }
+  const old = r.old.find(e => e[0] === h.dh);                                      // (b)
+  if (old) {
+    if ((await chainTag(base64ToRaw(old[1]), h.i)) !== h.t) return { status: "nomatch" };
+    return recvLateR2(r, h, blob, aad, commit);
+  }
+  if ((await chainTag(base64ToRaw(r.ntk), h.i)) !== h.t) return { status: "nomatch" };   // (c)
+  return recvNewChainR2(G, h, blob, aad, commit);
 }
 
 // A verified message from this device just decrypted under our CURRENT generation
@@ -1948,7 +2203,10 @@ function x4dhChainInfo(contactId, theirDeviceId) {
   if (!s?.gens) return null;
   const cur = s.gens[x4dhCurGen(s)], snd = s.gens[x4dhSendGen(s)];
   if (!cur || !snd) return null;
-  return { gen: x4dhSendGen(s), sendN: snd.s.n, recvN: cur.r.n, skipped: cur.r.sk.length, keepsRk0: x4dhCurGen(s) === 1 && !!s.gens[0] };
+  const info = { gen: x4dhSendGen(s), sendN: snd.s.n, recvN: cur.r.n, skipped: cur.r.sk.length, keepsRk0: x4dhCurGen(s) === 1 && !!s.gens[0] };
+  // R2 counters, for the log/test feedback: DH steps taken on each side, whether a send step is owed
+  if (snd.dr) { info.sSteps = snd.dr.sSteps | 0; info.rSteps = snd.dr.rSteps | 0; info.stepOwed = snd.dr.ours.priv === null; info.oldChains = cur.r.old?.length | 0; }
+  return info;
 }
 
 // Sessions from before R1 hold raw roots (rootKey, rk0Root) instead of generations. They
@@ -1956,24 +2214,29 @@ function x4dhChainInfo(contactId, theirDeviceId) {
 // sides, so no handshake is needed — and the raw roots are deleted. A session that is
 // not in a usable shape after this is dropped (it is re-established the ordinary way).
 async function migrateSessionsToChains() {
-  let converted = 0, dropped = 0;
+  let converted = 0, dropped = 0, r2Cutover = 0;
   for (const devs of Object.values(state.x4dhSessions)) {
     if (!isPlainObject(devs)) continue;
     for (const [did, s] of Object.entries(devs)) {
       if (!isPlainObject(s)) { delete devs[did]; dropped++; continue; }
       if (s.gens && !isPlainObject(s.gens)) delete s.gens;
-      for (const g of Object.keys(s.gens || {})) if (!genShapeOk(s.gens[g])) delete s.gens[g];
+      // R2 hard cutover: a gen 1 that is not a ratchet generation (an R1 symmetric chain) cannot be
+      // converted — there is no handshake ephemeral left to open a ratchet with. It is deleted here,
+      // the session below is then dropped as unusable, and the ordinary propose/HELLO path rebuilds it.
+      for (const g of Object.keys(s.gens || {})) {
+        if (!genShapeOk(s.gens[g], Number(g))) { if (Number(g) === 1) r2Cutover++; delete s.gens[g]; }
+      }
       if (s.stage === "rk1" && (s.rootKey || s.rk0Root)) {
+        // pre-R1 record (raw roots): gen 0 can still be built; gen 1 cannot (see above), so such a session is dropped below
         if (!s.gens) s.gens = {};
         if (typeof s.rk0Root === "string" && !s.gens[0]) s.gens[0] = await buildGen(base64ToRaw(s.rk0Root), !!s.initiator);
-        if (typeof s.rootKey === "string" && !s.gens[1]) s.gens[1] = await buildGen(base64ToRaw(s.rootKey), !!s.initiator);
         delete s.rootKey; delete s.rk0Root;
         converted++;
       }
       if ((s.stage === "rk1" && !s.gens?.[1]) || (s.stage === "rk0" && typeof s.rootKey !== "string" && !s.gens?.[0])) { delete devs[did]; dropped++; }
     }
   }
-  return { converted, dropped };
+  return { converted, dropped, r2Cutover };
 }
 
 /* ── packet signing ──
@@ -2481,7 +2744,9 @@ async function completeX4DHAck(contactId, theirDeviceId, theirEndpoint, sessionE
   catch (e) { mlog.warn(`X4DH       ML-KEM encapsulation failed (${e.message}) — not acking  ${pid(contactId, { deviceId: theirDeviceId })}`); return false; }
   const rk1 = await deriveX4DHRootStage2(rk0, dh3, dh4, { ss: kemEnc.ss, pub: kemAPub, ct: kemEnc.ct });
   kemEnc.ss.fill(0);
-  if (!(await upgradeX4DHSessionToRK1(contactId, theirDeviceId, sessionEpoch, rk1, "rk0"))) return false;
+  const upgradedOk = await upgradeX4DHSessionToRK1(contactId, theirDeviceId, sessionEpoch, rk1, "rk0", { ourPriv: ekBPriv, ourPub: ekBPub });
+  ekBPriv.fill(0);   // the session holds its own copy now (it is our first ratchet key until the initiator's first chain arrives)
+  if (!upgradedOk) return false;
 
   const ackObj = {
     type: "session:ack", from: state.publicId, to: buildAddress(contactId, theirEndpoint),
@@ -2596,7 +2861,7 @@ async function handleX4DHAck(msg) {
   const rk0    = base64ToRaw(session.rootKey);
   const kemPubSent = pending.kemPub;   // our own public key, kept for the transcript hash
   const rk1    = await deriveX4DHRootStage2(rk0, dh3, dh4, { ss: kemSS, pub: kemPubSent, ct: kemCt });
-  const upgraded = await upgradeX4DHSessionToRK1(msg.from, theirDeviceId, msg.sessionEpoch, rk1, "rk1");
+  const upgraded = await upgradeX4DHSessionToRK1(msg.from, theirDeviceId, msg.sessionEpoch, rk1, "rk1", { theirPub: ekBPub });
 
   // Ephemeral private keys' job is done — discard them now rather than
   // waiting for their scheduled expiry. (Also when the upgrade could not be
@@ -6151,7 +6416,7 @@ async function decryptChainIncoming(msg, commit) {
   const fromId = msg.from, blob = msg.blob;
   const h = parseChainHeader(blob.h);
   if (!h) throw new Error("bad chain header");
-  const aad = chainAad(msg.type, msg.from, msg.to, h.g, h.i);
+  const aad = chainAad(msg.type, msg.from, msg.to, h.g, h.i, h.dh, h.pn);
   // most recently established first — a cheap "most likely still active" order; the tag makes it matter little
   const devices = Object.entries(state.x4dhSessions[fromId] || {})
     .sort(([, a], [, b]) => (b.establishedAt || 0) - (a.establishedAt || 0));
@@ -6164,6 +6429,7 @@ async function decryptChainIncoming(msg, commit) {
       if (res.status === "nomatch") continue;
       if (res.status === "ok") {
         x4dhChainStrikes.delete(`${fromId}:${theirDeviceId}`);
+        if (res.stepped) mlog.info(`X4DH       R2 receive step  ${pid(fromId, { deviceId: theirDeviceId })}  new chain from dh=${h.dh.slice(0, 6)}  its previous chain had ${h.pn}`);
         return { plain: res.plain, viaX4DH: true, theirDeviceId, keyLabel: cand.label, chainDirty: res.dirty };
       }
       if (res.status === "consumed" && res.replay) {
@@ -6174,7 +6440,7 @@ async function decryptChainIncoming(msg, commit) {
       // The tag matched, so this IS the sender's chain — no other candidate can be. A retired
       // generation failing proves nothing about the live session (late packets, grace expiry).
       if (cand.label !== "retired") {
-        strike = { theirDeviceId, why: res.status === "consumed" ? "position already used, different iv" : res.status === "toofar" ? "position too far ahead" : "does not decrypt" };
+        strike = { theirDeviceId, why: res.status === "consumed" ? "position already used, different iv" : res.status === "toofar" ? "position too far ahead" : res.status === "bad" ? "ratchet header impossible for our state" : "does not decrypt" };
       }
       break search;
     }
