@@ -2,7 +2,7 @@
 
 A decentralised, encrypted messaging protocol built on WebSocket relay servers. No accounts, no central authority, no plaintext.
 
-Implementation version: `0.8.0`, reported informationally in the `version` field of `sig:relay_info` (not enforced). This document specifies the protocol as implemented, in enough detail to build an interoperable client. Packet shapes, key rules and signed field sets are exact; a peer that deviates will have its packets dropped. `X4DH.md` is the authoritative source for session establishment, session keys and send-readiness. `known-limitations.md` lists the permanent trade-offs.
+Implementation version: `0.9.0`, reported informationally in the `version` field of `sig:relay_info` (not enforced). This document specifies the protocol as implemented, in enough detail to build an interoperable client. Packet shapes, key rules and signed field sets are exact; a peer that deviates will have its packets dropped. `X4DH.md` is the authoritative source for session establishment, session keys and send-readiness. `known-limitations.md` lists the permanent trade-offs.
 
 ---
 
@@ -301,7 +301,7 @@ On `sig:auth_fail` the client does not retry immediately — the socket `onclose
 
 Five independent key families:
 
-- **Session chain keys** — one-time, one per message and direction, drawn from a hash chain seeded by an X4DH session root (see `X4DH.md`). Protect all `app:message` content.
+- **Session chain keys** — one-time, one per message and direction, drawn from a hash chain seeded by an X4DH session root; on generation 1 the chains are replaced as the conversation turns by an X25519 DH ratchet (see `X4DH.md`). Protect all `app:message` content.
 - **Session aux keys** — one static key per device pair and key generation, derived from the same root. Protect only self-sync backup traffic, which has no chain header to ratchet (see [Session aux key](#session-aux-key)).
 - **Static pairwise key** — per identity pair, derived from the two identity keys. Protects only [HELLO](#hello), `app:migrate`, the SDP/ICE blobs of `call:*` and `data:*`, and the `restore_req` blob.
 - **Backup key** — passphrase-derived and deterministic. Protects backup blobs, the restore token, local storage, and the discovery hello/ack of self-sync.
@@ -330,27 +330,36 @@ Static-static ECDH is symmetric, so both sides derive the same key. Self-targete
 
 ### Session chain keys (X4DH)
 
-Each X4DH root (`RK0`, `RK1`) is expanded once into two one-way chains, one per direction, and the raw root is then deleted (`RK0` stays until the live upgrade). Every `app:message` content packet is encrypted under its own message key:
+Each X4DH root (`RK0`, `RK1`) is expanded once and the raw root is then deleted (`RK0` stays until the live upgrade). Every `app:message` content packet is encrypted under its own message key. Generation 0 (`RK0`) expands into two fixed one-way chains, one per direction; generation 1 (`RK1`) expands into a root-ratchet key and the first tag keys, and its chains come from an X25519 DH ratchet:
 
 ```
+// generation 0
 CK_0     = HKDF-SHA256(ikm = root, salt = 32 zero bytes, info = "MeshChat-R1-v1/chain/i2r" or ".../r2i")   // chain seed, one per direction
 MK_i     = HMAC-SHA256(CK_i, 0x01)     // AES-256-GCM key for position i; used once, then deleted
 CK_(i+1) = HMAC-SHA256(CK_i, 0x02)     // replaces CK_i
+
+// generation 1: the same MK_i / CK_(i+1) steps run inside each chain; a chain starts from a DH step
+(RR', CK_0, NTK) = HKDF-SHA256(ikm = X25519(ourRatchetPriv, theirRatchetPub), salt = RR, info = "MeshChat-R2-v1/dh-step", 768 bits)   // split 32 / 32 / 32
 ```
 
-`i2r` runs from the fixed initiator of the pair to the responder (`X4DH.md` §3.1), `r2i` the other way. A message blob under a chain is
+On generation 0, `i2r` runs from the fixed initiator of the pair to the responder (`X4DH.md` §3.1), `r2i` the other way. On generation 1 each side holds an X25519 ratchet key pair and announces the public half as `dh` in every header; whoever speaks after having heard from the peer replaces its pair, runs a DH step and starts a new chain (`X4DH.md` §5.6). `NTK` is the tag key of the next chain in the same direction, so a chain's tag key is known one step before the chain exists. A message blob under a chain is
 
 ```json
-{ "v": 3, "h": { "g": 1, "i": 17, "t": "<base64url: 6 bytes>" }, "iv": "<base64url: 12 bytes>", "data": "<base64url>" }
+{ "v": 3, "h": { "g": 0, "i": 17, "t": "<base64url: 6 bytes>" }, "iv": "<base64url: 12 bytes>", "data": "<base64url>" }
+
+{ "v": 3, "h": { "g": 1, "i": 17, "t": "<base64url: 6 bytes>", "dh": "<base64url: 43 chars>", "pn": 4 }, "iv": "<base64url: 12 bytes>", "data": "<base64url>" }
 ```
 
-- `g` is the generation (`0` = `RK0`, `1` = `RK1`) and `i` the chain position (integer, `0 … 2^31 − 1`). The header has exactly these three fields; anything else is malformed.
-- `t` is the first 6 bytes of `HMAC-SHA256(TK, u32be(i))`, where `TK` is a per-direction tag key derived from the same root (`MeshChat-R1-v1/tag/i2r`, `.../r2i`). Only the two ends can compute it; it differs for every message, so it identifies no session to a relay, and it lets the receiver find the right chain without trial decryption and without deriving anything for a forged packet.
-- The AAD is `UTF-8( JSON.stringify( ["meshchat-chain-v1", type, from, to, g, i] ) )`, built from the envelope as received, so retyping, redirecting, or changing the generation or position fails the GCM tag. The envelope signature covers the whole blob, header included.
+- `g` is the generation (`0` = `RK0`, `1` = `RK1`) and `i` the chain position (integer, `0 … 2^31 − 1`). The header has exactly three fields for `g: 0` and exactly five for `g: 1`; anything else is malformed.
+- `t` is the first 6 bytes of `HMAC-SHA256(TK, u32be(i))`, where `TK` is the tag key of the chain: on generation 0 a per-direction key derived from the root (`MeshChat-R1-v1/tag/i2r`, `.../r2i`); on generation 1 the first chains' keys are derived from the root (`MeshChat-R2-v1/tag0/i2r`, `.../r2i`) and every later one comes out of the DH step as `NTK`. Only the two ends can compute it; it lets the receiver find the right chain without trial decryption and without deriving anything for a forged packet. On generation 1 it also identifies a new chain before any DH is done.
+- `dh` (generation 1) is the sender's current ratchet public key: 32 bytes as exactly 43 canonical unpadded base64url characters. `pn` is the number of positions the sender's previous chain had (integer, `0 … 2^31 − 1`, `0` if none).
+- The AAD is `UTF-8( JSON.stringify( ["meshchat-chain-v1", type, from, to, g, i] ) )` on generation 0 and `UTF-8( JSON.stringify( ["meshchat-chain-v2", type, from, to, g, i, dh, pn] ) )` on generation 1, built from the envelope as received, so retyping, redirecting, or changing the generation, position, ratchet key or `pn` fails the GCM tag. The envelope signature covers the whole blob, header included.
 
-**Receiver.** The chain is found by tag, advanced at most `CHAIN_MAX_FORWARD` (2000) positions on a copy, and the keys of the skipped positions are kept (the newest 100, for 24 h) so that late or reordered packets still open. The chain **commits** — advances, stores skipped keys, records the position and `iv` — only when the tag matched, the AEAD tag passed and the envelope signature verified. A consumed position seen again with the same `iv` is a quiet duplicate; with a different `iv` it is a sender that re-used a position. Three authenticated but unreadable packets in a row on one session drop it and the ordinary re-establishment takes over (`X4DH.md` §9.1).
+**Relay visibility.** On generation 0 the tag differs for every message, so it identifies no session to a relay. On generation 1 the header adds `dh` and `pn` in the clear: `dh` stays the same through a chain and changes with each new chain, so a relay can group messages by chain and see turn-taking, and `pn` shows the length of the previous chain. Header encryption is not implemented (`known-limitations.md`).
 
-**Sender.** The next position is taken under a per-session lock, the packet is sealed, and the spent positions are saved before the packet leaves (see [Per-device fanout](#per-device-fanout)). The send generation is the newest one the peer has demonstrably reached; the receiver tries every generation still alive. Generations, send-readiness and the exact rules are in `X4DH.md` §5.3–§5.5, §7 and §8.
+**Receiver.** The chain is found by tag, advanced at most `CHAIN_MAX_FORWARD` (2000) positions on a copy, and the keys of the skipped positions are kept (the newest 100, for 24 h) so that late or reordered packets still open. On generation 1 the header's `dh` selects the chain: the current receive chain; one of the last five finished chains (`R2_OLD_CHAINS_KEEP`), for late packets only, which advance nothing; or, when the tag matches the next chain's tag key, a **new chain**, which runs a DH step, keeps the keys of the previous chain's positions up to `pn`, and spends the receiver's ratchet private key (`X4DH.md` §5.6, §8.2). The chain **commits** — advances, stores skipped keys, records the position and `iv` — only when the tag matched, the AEAD tag passed and the envelope signature verified. A consumed position seen again with the same `iv` is a quiet duplicate; with a different `iv` it is a sender that re-used a position. Three authenticated but unreadable packets in a row on one session drop it and the ordinary re-establishment takes over (`X4DH.md` §9.1); on generation 1 a header that cannot be true for the receiver's state (a second new chain while it owes a send step, a `pn` below what was received, a failing DH) counts the same way. A packet that matches none of the remembered chains is not a strike and triggers no recovery: a peer rewound by more than five chains stays unreadable until the session is dropped by hand.
+
+**Sender.** The next position is taken under a per-session lock, the packet is sealed, and the spent positions are saved before the packet leaves (see [Per-device fanout](#per-device-fanout)). On generation 1 a send step (a fresh ratchet key, a DH step, a new chain) comes first when the sender has no send chain or its ratchet private key was spent by a receive step; a responder with no ratchet key from the peer yet takes no key and the message is not sent under that session. The send generation is the newest one the peer has demonstrably reached; the receiver tries every generation still alive. Generations, send-readiness and the exact rules are in `X4DH.md` §5.3–§5.6, §7 and §8.
 
 ### Session aux key
 
@@ -443,7 +452,7 @@ Device pairs establish an X4DH session — an asynchronous root-key agreement th
 - are **always durably buffered** in addition to live delivery (a stale-but-not-yet-closed session of the same identity could otherwise swallow a packet meant for a device still catching up). `session:propose` additionally overwrites per sender in its own bucket and uses the ordinary 24 h TTL; `session:ack` is not overwritten;
 - **never trigger a push**.
 
-Session state is local-only and stored encrypted at rest under the backup key; chain keys, skipped keys and (until the upgrade) the `RK0` root are never part of any backup or export. A send saves its spent chain positions before the packet leaves; a receive saves the message and then the consumed positions before it acknowledges (`X4DH.md` §6).
+Session state is local-only and stored encrypted at rest under the backup key; chain keys, skipped keys, the ratchet private key and root-ratchet key of generation 1, and (until the upgrade) the `RK0` root are never part of any backup or export. A send saves its spent chain positions before the packet leaves; a receive saves the message and then the consumed positions before it acknowledges (`X4DH.md` §6).
 
 ---
 
@@ -591,7 +600,7 @@ Normative order:
 2. Look up `contact = contacts[from]`. No contact: if `blob.intro === 1` hand to the QR-intro handler, else drop. A blocked contact: drop.
 3. Mark the sender online.
 4. **Verify the envelope signature** (`valid`) before anything is opened: a chain advances only for a packet that verified.
-5. **Decrypt.** A `v:3` chain blob: parse the header strictly, build the AAD from the envelope *as received*, find the sender's chain by tag among every session held for that sender (most recently established first) and every live key generation, and open the packet under that position's one-time key (see [Session chain keys](#session-chain-keys-x4dh), `X4DH.md` §8.2). A `v:2` blob: the static pairwise key. A tag that matches no chain, or a failed GCM tag, fails cleanly. The chain commits only if the packet opened **and** `valid`; a signed packet that matches a live chain but cannot be read counts as a strike against that session (three in a row drop it, `X4DH.md` §9.1). Record which key worked (session + generation, or static).
+5. **Decrypt.** A `v:3` chain blob: parse the header strictly, build the AAD from the envelope *as received*, find the sender's chain by tag among every session held for that sender (most recently established first) and every live key generation (on generation 1, first by the header's `dh`: current chain, a remembered finished chain, or a new chain), and open the packet under that position's one-time key (see [Session chain keys](#session-chain-keys-x4dh), `X4DH.md` §8.2). A `v:2` blob: the static pairwise key. A tag that matches no chain, or a failed GCM tag, fails cleanly. The chain commits only if the packet opened **and** `valid`; a signed packet that matches a live chain but cannot be read counts as a strike against that session (three in a row drop it, `X4DH.md` §9.1). Record which key worked (session + generation, or static).
 6. **If the static key worked and `plain.type !== "hello"`, drop the packet** before it touches the device registry, dedup cache, unread counters or ack.
 7. If decrypted under a session chain and valid, `plain.deviceId` must equal the session's device; a mismatch sets `valid = false`.
 8. If valid and decrypted under the session's **current** generation `1` (`RK1`), confirm the peer holds `RK1` (see `X4DH.md` §7).
@@ -1364,7 +1373,7 @@ Everything about *you* or *this device* sits in one panel (the gear in the sideb
 | `meshchat_peer_tokens_v1_<publicId>`   | per identity | Restore tokens held for contacts |
 | `meshchat_known_devices_v1_<publicId>` | per identity | Device registry |
 | `meshchat_send_counters_v1_<publicId>` | per identity | Per-contact outbound `n` counters for this device |
-| `meshchat_x4dh_sessions_v1_<publicId>` | per identity | X4DH session state — chain keys and positions per generation, skipped keys, and an `RK0` root until the upgrade — encrypted at rest under the backup key |
+| `meshchat_x4dh_sessions_v1_<publicId>` | per identity | X4DH session state — chain keys and positions per generation, skipped keys, the DH-ratchet state of generation 1, and an `RK0` root until the upgrade — encrypted at rest under the backup key |
 | `meshchat_device_seed_v1_<publicId>`   | per device   | Raw 32-byte device seed (base64url). Never shared, never backed up |
 | `meshchat_push_pref_v1_<publicId>`     | per device   | Push opt-in (`"1"`/`"0"`). The `PushSubscription` lives in the browser |
 | `<key>_unreadable`                     | per store    | Quarantined copy of a contact-store or X4DH-session blob that failed to decrypt or parse (see below) |
@@ -1393,7 +1402,7 @@ Held in memory only, never persisted: pending X4DH proposal ephemerals, retired 
 | `WS_PORT`             | `8888`        | WebSocket signal server port |
 | `RELAY_WSS_URL`       | —             | Public WSS URL of this relay. **Required for auth**: its host is what clients' auth proofs are bound to; with no valid value the relay refuses every `sig:auth_init` (`relay_not_configured`) |
 | `RELAY_AUTH_HOSTS`    | —             | Extra hostnames (bare, or full URLs; comma-separated) this relay also accepts an auth proof for. Only meaningful on top of a valid `RELAY_WSS_URL` |
-| `PROTOCOL_VERSION`    | `0.8.0`       | Reported on `sig:relay_info`; informational |
+| `PROTOCOL_VERSION`    | `0.9.0`       | Reported on `sig:relay_info`; informational |
 | `WS_MAX_SIZE`         | `2097152`     | Outer bound on any frame, in bytes. The per-type caps below it are clamped to this |
 | `FRAME_CAP_PREAUTH`   | `1024`        | Largest frame accepted before auth |
 | `FRAME_CAP_TINY`      | `4096`        | `session:*`, `app:burn`, `sig:announce`, `sig:ping`, `sig:relay_req` |
@@ -1508,5 +1517,5 @@ Held in memory only, never persisted: pending X4DH proposal ephemerals, retired 
 
 ---
 
-*MeshChat Protocol v1 — implementation 0.8.0 — experimental, subject to change*
+*MeshChat Protocol v1 — implementation 0.9.0 — experimental, subject to change*
 *Last updated: October 2026*

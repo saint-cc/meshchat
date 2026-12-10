@@ -19,7 +19,7 @@ There are no accounts to create and no passwords stored on any server. Your pass
 Contacts are added by exchanging a shareable address (QR code or copy-paste). This contains your X25519 
 public key (used for key agreement), your Ed25519 public key (used for signing), and your current relay address. No registration or central directory is required.
 
-Message content is encrypted with AES-256-GCM under a per-device-pair session key agreed through X4DH (see `X4DH.md`), and every message is signed with Ed25519 before it leaves your device. The static key derived from your two identity keys is used only for the content-free HELLO and a few signalling blobs, never for message content.
+Message content is encrypted with AES-256-GCM under a one-time key per message, drawn from a ratchet that is seeded by a per-device-pair session agreed through X4DH (see `X4DH.md`), and every message is signed with Ed25519 before it leaves your device. The static key derived from your two identity keys is used only for the content-free HELLO and a few signalling blobs, never for message content.
 
 ---
 
@@ -31,7 +31,7 @@ MeshChat separates identity, trust and transport. Devices establish their own cr
 
 - End-to-end encrypted text, image and audio messages
 - Per-message Ed25519 signatures, verified on receipt (an unverified message is shown with a warning, not hidden)
-- Per-device session establishment (X4DH) with partial forward secrecy. Message content is session-only: there is no fallback to the static identity key, and a message to a device without a ready session is held on your device and sent automatically once one exists. See `known-limitations.md` for exactly what this does and doesn't cover
+- Per-device session establishment (X4DH) with a per-message ratchet: forward secrecy, and for sessions that completed the live upgrade a Diffie-Hellman ratchet that recovers after a copy of the session state once the conversation has turned (the recovery is not post-quantum yet). Message content is session-only: there is no fallback to the static identity key, and a message to a device without a ready session is held on your device and sent automatically once one exists. See `known-limitations.md` for exactly what this does and doesn't cover
 - Held outbox: messages wait locally (up to 24 hours) for a secure session instead of being sent under a weaker key
 - Peer-to-peer voice calling over WebRTC (STUN only, no TURN, by design — see `known-limitations.md`)
 - No accounts, email addresses or phone numbers
@@ -214,6 +214,7 @@ while remaining reachable.
 * recipient public ID
 * message timing
 * approximate message size
+* for message packets, the sender's current ratchet public key and the length of its previous chain — enough to group a device's consecutive messages and to see when the conversation changes direction (see `known-limitations.md`)
 * relay currently used by connected clients
 * a per-device routing id (it cannot be linked to the device id your contacts see)
 
@@ -229,7 +230,8 @@ while remaining reachable.
 ### Important limitations
 
 * Passphrase security is everything.
-* Forward secrecy is **partial**: message content only ever travels under per-device-pair X4DH sessions, with a one-time key per message from a symmetric chain, and a session that has completed its live upgrade also protects against a later compromise of your identity keys (see `X4DH.md`). There is no post-compromise recovery yet (no DH or post-quantum ratchet). A device pair without a session cannot exchange content at all; messages are held until one is established. See `known-limitations.md` for the complete picture.* Relay operators can observe IP addresses.
+* Forward secrecy is **partial**: message content only ever travels under per-device-pair X4DH sessions, with a one-time key per message, and a session that has completed its live upgrade also protects against a later compromise of your identity keys (see `X4DH.md`). Such a session is also a Diffie-Hellman ratchet, so a copy of the stored session state stops being useful after the conversation has gone back and forth once — but only if both sides keep talking (a one-way stream never renews its keys), and the renewal is classical, not post-quantum. A session that has not completed the live upgrade has no such recovery. A device pair without a session cannot exchange content at all; messages are held until one is established. See `known-limitations.md` for the complete picture.
+* Relay operators can observe IP addresses.
 * **Auto login is a convenience with a cost.** When ticked, the browser keeps your identity's master secret (not your passphrase) encrypted under a key stored beside it. Anyone with access to that browser profile can open your identity. Leave it off on shared or untrusted devices. Logout and BURN remove it.
 * MeshChat is **not** an anonymity network and is not a replacement for Tor.
 
