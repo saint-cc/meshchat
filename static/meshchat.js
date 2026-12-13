@@ -5965,6 +5965,8 @@ function getOrOpenRelayConn(url, messageOnly) {
   return entry;
 }
 const MIGRATE_DRAIN_DELAY_MS = 10_000;
+const SIGNAL_READY_TIMEOUT_MS = 10_000;  // how long a migrate notice waits for the new socket to authenticate
+const SIGNAL_READY_POLL_MS    = 100;
 const MIGRATE_DRAIN_OPEN_MS  = 3_000;
 let migrationLocked = false;
 
@@ -7084,8 +7086,25 @@ function selfDestruct() {
        since "couldn't reach the old relay" has no salvageable fallback
        destination the way a contact's unreachable relay does.
 ══════════════════════════════════════════ */
+// Resolves true once the main signal socket is open AND authenticated, false
+// after timeoutMs. Needed right after rebootSignal(), when the new socket is
+// still connecting and sendSignal() would silently drop the packet.
+function whenSignalReady(timeoutMs = SIGNAL_READY_TIMEOUT_MS) {
+  return new Promise(resolve => {
+    const t0 = Date.now();
+    (function check() {
+      if (state.ws?.readyState === WebSocket.OPEN && authState.step === "done") return resolve(true);
+      if (Date.now() - t0 >= timeoutMs) return resolve(false);
+      setTimeout(check, SIGNAL_READY_POLL_MS);
+    })();
+  });
+}
+
 async function notifyMigration(newRelay, ts, oldRelay) {
   const payload = { newRelay, ts };
+  // Started once, awaited only by contacts that need the signal fallback, so
+  // notices going over their own relay connections aren't held up.
+  const signalReady = whenSignalReady();
 
   for (const id of Object.keys(state.contacts)) {
     if (id === state.publicId) continue;
@@ -7094,7 +7113,13 @@ async function notifyMigration(newRelay, ts, oldRelay) {
     try {
       const migMsgObj = await sealEnvelope("app:migrate", state.publicId, id, contact.encKey, payload);
       const viaRelay  = sendToRelay(id, migMsgObj, true);
-      if (!viaRelay) sendSignal(migMsgObj);
+      if (!viaRelay) {
+        if (!(await signalReady)) {
+          mlog.warn(`→ MIGRATE      to   ${pid(id)} — NOT sent, new relay not ready`);
+          continue;
+        }
+        sendSignal(migMsgObj);
+      }
       mlog.info(`→ MIGRATE      to   ${pid(id)}  via=${viaRelay ? "relay" : "signal(fallback)"}`);
     } catch(e) {
       mlog.warn(`→ MIGRATE      to   ${pid(id)} — encrypt failed: ${e.message}`);
