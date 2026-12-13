@@ -13,6 +13,7 @@
     --mine:     #1e3a4a;
     --theirs:   #1e1e1e;
     --danger:   #e57373; 
+    --bottom-bar-h: 62px;
   }
 
   /* body is a flex column: #loginScreen / #appContainer take the page, and the docked log (#meshLog, last in
@@ -97,11 +98,14 @@
     background: #111; /* default off — JS controls online colour */
     flex-shrink: 0;
   }
-  #syncStatus { font-size: 10px; color: var(--muted); padding: 6px 16px; border-top: 1px solid var(--border); letter-spacing: 0.05em; min-height: 26px; }
+  /* --bottom-bar-h is shared by the sidebar's two status rows and the chat input, so their top lines meet */
+  #syncStatus { font-size: 10px; color: var(--muted); padding: 6px 16px; border-top: 1px solid var(--border); letter-spacing: 0.05em; height: 26px; flex-shrink: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #connectionStatus {
     display: flex; align-items: center; gap: 8px; padding: 12px 16px;
     border-top: 1px solid var(--border); font-size: 10px; color: var(--muted); letter-spacing: 0.05em;
+    height: calc(var(--bottom-bar-h) - 26px); flex-shrink: 0; cursor: pointer; user-select: none;
   }
+  #connectionStatus:hover { background: var(--surface2); color: var(--dim); }
   #connDot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); flex-shrink: 0; transition: background 0.3s; }
   #connDot.connected { background: var(--online); }
 
@@ -144,10 +148,10 @@
     color: var(--dim); font-size: 10px; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
     max-width: min(480px, 100%);
   }
-  #chatInputContainer { display: flex; border-top: 1px solid var(--border); }
+  #chatInputContainer { display: flex; border-top: 1px solid var(--border); height: var(--bottom-bar-h); flex-shrink: 0; }
   #chatInput {
     flex: 1; background: var(--surface); border: none; color: var(--text);
-    padding: 14px 16px; font-family: inherit; font-size: 13px; outline: none;
+    padding: 14px 16px; font-family: inherit; font-size: 13px; outline: none; resize: none;
   }
   #sendButton {
     background: none; border: none; border-left: 1px solid var(--border); color: var(--accent);

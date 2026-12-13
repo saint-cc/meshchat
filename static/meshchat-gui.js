@@ -2506,6 +2506,8 @@ async function saveOwnRelay() {
 
   $("settingsBackupBtn").onclick  = () => { closeSettings(); openExportModal(); };
   $("settingsLogBtn").onclick     = () => { closeSettings(); mlog.toggle(); };   // the log is docked in the page now — the settings overlay would cover it, so close that first (like BACKUP / MIGRATE)
+  $("connectionStatus").onclick   = () => mlog.toggle();   // shortcut to the log
+  $("connectionStatus").title     = "show / hide log";
   $("settingsRelaySave").onclick  = saveOwnRelay;
   $("settingsRelay").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveOwnRelay(); } });
   $("settingsMigrateBtn").onclick = () => { closeSettings(); contactAction("migrate"); };
