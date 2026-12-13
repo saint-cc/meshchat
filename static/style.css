@@ -148,6 +148,12 @@
     color: var(--dim); font-size: 10px; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
     max-width: min(480px, 100%);
   }
+  #attachBar { display: none; align-items: center; gap: 12px; padding: 8px 16px; border-top: 1px solid var(--border); background: var(--surface); font-size: 10px; color: var(--muted); letter-spacing: 0.05em; }
+  #attachBar.open { display: flex; }
+  #attachThumb { max-width: 120px; max-height: 80px; border: 1px solid var(--border); }
+  #attachBar span { flex: 1; }
+  #attachRemove { background: none; border: 1px solid var(--border); color: var(--dim); width: 28px; height: 28px; cursor: pointer; flex-shrink: 0; }
+  #attachRemove:hover { border-color: var(--danger); color: var(--danger); }
   #chatInputContainer { display: flex; border-top: 1px solid var(--border); height: var(--bottom-bar-h); flex-shrink: 0; }
   #chatInput {
     flex: 1; background: var(--surface); border: none; color: var(--text);

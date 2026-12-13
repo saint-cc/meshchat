@@ -6156,9 +6156,11 @@ function stopAudioRecord() {
   if (mediaRecorder?.state === "recording") mediaRecorder.stop();
 }
 
-async function sendImageMessage(file) {
-  if (!state.currentChat) return;
-  const contact = state.contacts[state.currentChat];
+// Resolves once the image has been handed to the send path, so a caller can
+// send a following text after it (see sendMessage).
+async function sendImageMessage(file, peerId = state.currentChat) {
+  if (!peerId) return;
+  const contact = state.contacts[peerId];
   if (!contact?.encKey) return;
 
   const bitmap = await createImageBitmap(file);
@@ -6169,51 +6171,54 @@ async function sendImageMessage(file) {
   const canvas = Object.assign(document.createElement("canvas"), { width: w, height: h });
   canvas.getContext("2d").drawImage(bitmap, 0, 0, w, h);
 
-  canvas.toBlob(async (blob) => {
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.85));
+  const dataUrl = await new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onloadend = async () => {
-      const base64   = reader.result.substring(reader.result.indexOf(",") + 1);
-      const mimeType = "image/jpeg";
-      const ts       = Date.now();
-      const id       = crypto.randomUUID();
-      const sig      = signMessage({ id, from: state.publicId, type: "image", mimeType, ts }, state.currentChat);
-
-      let status = "failed";
-      let sentN  = null;
-      let ackPointer = {};
-      try {
-        const me       = state.contacts[state.publicId];
-        const relay    = me?.lastRelay ? { wss: me.lastRelay } : undefined;
-
-        sentN = nextSendCounter(state.currentChat);
-        ackPointer = getAckPointer(state.currentChat) || {};
-        const payload = { id, type: "image", data: base64, mimeType, ts, ...(sig ? { sig } : {}), deviceId: state.deviceId, endpointId: state.endpointId, n: sentN, ...ackPointer, ...(relay ? { relay } : {}) };
-
-        const encBlob = await encryptObject(state.encKey, { data: base64, mimeType });
-        imageCache[id] = { encBlob, mimeType };
-
-        const res = await sendContent(state.currentChat, payload, { label: "IMAGE" });
-        packetCache[id] = { envelope: res.fanned?.envelopes[0] || null, payload };
-        status = res.outcome;
-        if (res.fanned) mlog.info(`→ IMAGE        to   ${pid(state.currentChat)}  ${w}×${h}  ${fanSummary(res.fanned)}`);
-      } catch(e) {
-        mlog.err(`→ IMAGE        to   ${pid(state.currentChat)} — send failed: ${e.message}`);
-      }
-
-      const stored = { id, from: state.publicId, type: "image", mimeType, ts, ...(sig ? { sig } : {}), valid: true, status, deviceId: state.deviceId, n: sentN, ...ackPointer };
-      contact.messages = mergeMessages(contact.messages, [stored]);
-      if (status === "sent") sendSelfSync(contact.publicId, stored);   // stub only — see sendSelfSync
-      await saveContacts();
-      renderMessages();
-      updateContactPreview();   // sidebar preview otherwise only ever updates on incoming traffic
-    };
+    reader.onload  = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
     reader.readAsDataURL(blob);
-  }, "image/jpeg", 0.85);
+  });
+
+  const base64   = dataUrl.substring(dataUrl.indexOf(",") + 1);
+  const mimeType = "image/jpeg";
+  const ts       = Date.now();
+  const id       = crypto.randomUUID();
+  const sig      = signMessage({ id, from: state.publicId, type: "image", mimeType, ts }, peerId);
+
+  let status = "failed";
+  let sentN  = null;
+  let ackPointer = {};
+  try {
+    const me       = state.contacts[state.publicId];
+    const relay    = me?.lastRelay ? { wss: me.lastRelay } : undefined;
+
+    sentN = nextSendCounter(peerId);
+    ackPointer = getAckPointer(peerId) || {};
+    const payload = { id, type: "image", data: base64, mimeType, ts, ...(sig ? { sig } : {}), deviceId: state.deviceId, endpointId: state.endpointId, n: sentN, ...ackPointer, ...(relay ? { relay } : {}) };
+
+    const encBlob = await encryptObject(state.encKey, { data: base64, mimeType });
+    imageCache[id] = { encBlob, mimeType };
+
+    const res = await sendContent(peerId, payload, { label: "IMAGE" });
+    packetCache[id] = { envelope: res.fanned?.envelopes[0] || null, payload };
+    status = res.outcome;
+    if (res.fanned) mlog.info(`→ IMAGE        to   ${pid(peerId)}  ${w}×${h}  ${fanSummary(res.fanned)}`);
+  } catch(e) {
+    mlog.err(`→ IMAGE        to   ${pid(peerId)} — send failed: ${e.message}`);
+  }
+
+  const stored = { id, from: state.publicId, type: "image", mimeType, ts, ...(sig ? { sig } : {}), valid: true, status, deviceId: state.deviceId, n: sentN, ...ackPointer };
+  contact.messages = mergeMessages(contact.messages, [stored]);
+  if (status === "sent") sendSelfSync(contact.publicId, stored);   // stub only — see sendSelfSync
+  await saveContacts();
+  renderMessages();
+  updateContactPreview();   // sidebar preview otherwise only ever updates on incoming traffic
 }
 
 async function sendAudioMessage(blob) {
   if (!state.currentChat) return;
-  const contact = state.contacts[state.currentChat];
+  const peerId = state.currentChat;   // the chat may be switched while we await
+  const contact = state.contacts[peerId];
   if (!contact?.encKey) return;
 
   const reader = new FileReader();
@@ -6223,7 +6228,7 @@ async function sendAudioMessage(blob) {
     const ts       = Date.now();
     const id       = crypto.randomUUID();
     const mimeType = blob.type;
-    const sig      = signMessage({ id, from: state.publicId, type: "audio", mimeType, ts }, state.currentChat);
+    const sig      = signMessage({ id, from: state.publicId, type: "audio", mimeType, ts }, peerId);
 
     let status = "failed";
     let sentN  = null;
@@ -6232,20 +6237,20 @@ async function sendAudioMessage(blob) {
       const me       = state.contacts[state.publicId];
       const relay    = me?.lastRelay ? { wss: me.lastRelay } : undefined;
 
-      sentN = nextSendCounter(state.currentChat);
-      ackPointer = getAckPointer(state.currentChat) || {};
+      sentN = nextSendCounter(peerId);
+      ackPointer = getAckPointer(peerId) || {};
       const payload = { id, type: "audio", data: base64, mimeType, ts, ...(sig ? { sig } : {}), deviceId: state.deviceId, endpointId: state.endpointId, n: sentN, ...ackPointer, ...(relay ? { relay } : {}) };
 
       // store encrypted in memory cache — never raw
       const encBlob = await encryptObject(state.encKey, { data: base64, mimeType });
       audioCache[id] = { encBlob, mimeType };
 
-      const res = await sendContent(state.currentChat, payload, { label: "AUDIO" });
+      const res = await sendContent(peerId, payload, { label: "AUDIO" });
       packetCache[id] = { envelope: res.fanned?.envelopes[0] || null, payload };
       status = res.outcome;
-      if (res.fanned) mlog.info(`→ AUDIO        to   ${pid(state.currentChat)}  size=${blob.size}b  ${fanSummary(res.fanned)}`);
+      if (res.fanned) mlog.info(`→ AUDIO        to   ${pid(peerId)}  size=${blob.size}b  ${fanSummary(res.fanned)}`);
     } catch(e) {
-      mlog.err(`→ AUDIO        to   ${pid(state.currentChat)} — send failed: ${e.message}`);
+      mlog.err(`→ AUDIO        to   ${pid(peerId)} — send failed: ${e.message}`);
     }
 
     // stub in messages — data stays in audioCache only
@@ -7324,12 +7329,22 @@ async function sendSelfSync(peerId, stored) {
 async function sendMessage() {
   const input = document.getElementById("chatInput");
   const text  = input.value.trim();
-  if (!text || !state.currentChat) return;
-  const contact = state.contacts[state.currentChat];
+  if (!state.currentChat) return;
+  const peerId = state.currentChat;   // the chat may be switched while we await
+  const contact = state.contacts[peerId];
   if (!contact?.encKey) return;
+  const image = takeAttachment(peerId);   // pasted image waiting above the input, if any
+  if (!text && !image) return;
+  input.value = "";   // now, not after the send: by then the box may hold another chat's draft
+  // image and text go out as two separate messages, image first
+  if (image) {
+    try { await sendImageMessage(image, peerId); }
+    catch(e) { mlog.err(`→ IMAGE        to   ${pid(peerId)} — send failed: ${e.message}`); }
+  }
+  if (!text) return;
   const ts = Date.now(), id = crypto.randomUUID();
   const fromId = state.publicId;
-  const sig = signMessage({ id, from: fromId, ts, text }, state.currentChat);
+  const sig = signMessage({ id, from: fromId, ts, text }, peerId);
 
   // status is purely client-side optimism — "did this packet genuinely
   // leave the device" (a live relay connection, or the main signal socket
@@ -7342,23 +7357,22 @@ async function sendMessage() {
   try {
     const me     = state.contacts[state.publicId];
     const relay  = me?.lastRelay ? { wss: me.lastRelay } : undefined;
-    sentN = nextSendCounter(state.currentChat);
-    ackPointer = getAckPointer(state.currentChat) || {};
+    sentN = nextSendCounter(peerId);
+    ackPointer = getAckPointer(peerId) || {};
     const payload = { id, text, ts, ...(sig ? { sig } : {}), deviceId: state.deviceId, endpointId: state.endpointId, n: sentN, ...ackPointer, ...(relay ? { relay } : {}) };
 
-    const res = await sendContent(state.currentChat, payload, { label: "MSG" });
+    const res = await sendContent(peerId, payload, { label: "MSG" });
     packetCache[id] = { envelope: res.fanned?.envelopes[0] || null, payload };
     status = res.outcome;   // "waiting" = held until a session is ready (see HELD OUTBOX)
-    if (res.fanned) mlog.info(`→ MSG          to   ${pid(state.currentChat)}  ${fanSummary(res.fanned)}`);
+    if (res.fanned) mlog.info(`→ MSG          to   ${pid(peerId)}  ${fanSummary(res.fanned)}`);
     mlog.debug(`MSG content: "${text.slice(0,40)}${text.length>40?"…":""}"  id=${id}`);
   } catch(e) {
-    mlog.err(`→ MSG          to   ${pid(state.currentChat)} — send failed: ${e.message}`);
+    mlog.err(`→ MSG          to   ${pid(peerId)} — send failed: ${e.message}`);
   }
 
   const stored = { id, from: fromId, text, ts, ...(sig ? { sig } : {}), valid: true, status, deviceId: state.deviceId, n: sentN, ...ackPointer };
   contact.messages = mergeMessages(contact.messages, [stored]);
   await saveContacts();
-  input.value = "";
   renderMessages();
   updateContactPreview();   // sidebar preview otherwise only ever updates on incoming traffic
   if (status === "sent") sendSelfSync(contact.publicId, stored);   // mirror to our other devices — see sendSelfSync (a held message mirrors when it is really sent)

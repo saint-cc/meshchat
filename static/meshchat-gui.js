@@ -1149,8 +1149,51 @@ function updateChatRelayInfo(id) {
   }
 }
 
+// Unsent input text per chat. Memory only, on purpose — never written to storage.
+const chatDrafts = new Map();
+
+function swapDraft(fromId, toId) {
+  if (fromId === toId) return;
+  const input = document.getElementById("chatInput");
+  if (fromId) chatDrafts.set(fromId, input.value);
+  input.value = chatDrafts.get(toId) || "";
+}
+
+// A pasted image waits above the input until SEND / Enter. One per chat, memory only.
+const chatAttachments = new Map();   // contactId → { file, url }
+
+function renderAttachment() {
+  const bar = document.getElementById("attachBar");
+  const att = chatAttachments.get(state.currentChat);
+  bar.classList.toggle("open", !!att);
+  const img = document.getElementById("attachThumb");
+  if (att) img.src = att.url;
+  else     img.removeAttribute("src");
+  if (chatStick) scrollChatToBottom();   // the bar takes height away from the messages
+}
+
+function removeAttachment(id) {
+  const att = chatAttachments.get(id);
+  if (!att) return null;
+  URL.revokeObjectURL(att.url);
+  chatAttachments.delete(id);
+  if (id === state.currentChat) renderAttachment();
+  return att.file;
+}
+
+function stageAttachment(id, file) {
+  removeAttachment(id);   // a second paste replaces the first
+  chatAttachments.set(id, { file, url: URL.createObjectURL(file) });
+  renderAttachment();
+}
+
+// used by sendMessage (meshchat.js): hands over the waiting image and clears the bar
+function takeAttachment(id) { return removeAttachment(id); }
+
 function openChat(id) {
+  swapDraft(state.currentChat, id);
   state.currentChat = id;
+  renderAttachment();
   state.unread[id]  = 0;
   document.getElementById("appContainer").classList.add("chatOpen");
   const c      = state.contacts[id];
@@ -2599,6 +2642,13 @@ if (imageBtn && imageInput) {
     if (file) { sendImageMessage(file); imageInput.value = ""; }
   });
 }
+document.getElementById("attachRemove").onclick = () => {
+  removeAttachment(state.currentChat);
+  document.getElementById("chatInput").focus();
+};
+document.getElementById("chatInput").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") removeAttachment(state.currentChat);
+});
 document.getElementById("chatInput").addEventListener("paste", (e) => {
   if (!state.currentChat) return;
   const items = e.clipboardData?.items;
@@ -2607,7 +2657,7 @@ document.getElementById("chatInput").addEventListener("paste", (e) => {
     if (item.type.startsWith("image/")) {
       e.preventDefault();
       const file = item.getAsFile();
-      if (file) sendImageMessage(file);
+      if (file && state.contacts[state.currentChat]?.encKey) stageAttachment(state.currentChat, file);
       return;
     }
   }
