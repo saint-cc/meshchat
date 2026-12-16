@@ -1223,48 +1223,6 @@ function openChat(id) {
   document.getElementById("chatInput").focus();
 }
 
-/* ── missing-message banner — see recordKnownDevice (meshchat.js) for
-   how `missing` gets populated (send-counter gap detection) and
-   Roadmap.md for why this is display-only for now: no wire-level
-   backfill request exists yet, and the sender may no longer even have
-   the message locally (15-message retention in serialiseContacts()).
-   Deliberately a single banner, not per-message placeholders spliced
-   into the timeline — we don't know WHERE chronologically a message we
-   never received belongs, only its device-relative n. ── */
-function buildMissingBanner(contactId) {
-  const contactDevices = Object.values(state.knownDevices[contactId] || {});
-  const allMissing = contactDevices.flatMap(d => Array.isArray(d.missing) ? d.missing : []);
-  if (!allMissing.length) return null;
-
-  // This clears itself automatically the moment the actual message shows
-  // up through ANY path — live, backup, restore, or manual sync (see
-  // reconcileMissingDevices in meshchat.js), not just a literal resend.
-  // The ✕ here is for the other case: no wire-level backfill request
-  // exists yet (see Roadmap.md), and the sender's local retention is only
-  // 15 messages per contact, so some gaps are permanent and nothing will
-  // ever arrive to clear them on their own. Dismissing doesn't claim the
-  // message was found — it just stops the warning.
-  const wrap = document.createElement("div");
-  wrap.style.cssText = "display:flex;align-items:center;justify-content:center;gap:6px;margin:2px 0";
-
-  const banner = document.createElement("span");
-  banner.className = "systemMsg";
-  banner.style.cssText = "color:var(--danger);opacity:0.9;margin:0";
-  banner.textContent = allMissing.length === 1
-    ? `⚠ message #${allMissing[0]} not received yet`
-    : `⚠ ${allMissing.length} messages not received yet (#${Math.min(...allMissing)}–#${Math.max(...allMissing)})`;
-  wrap.appendChild(banner);
-
-  const dismissBtn = document.createElement("button");
-  dismissBtn.textContent = "✕";
-  dismissBtn.title = "dismiss — this doesn't recover the message, just stops the warning";
-  dismissBtn.style.cssText = "background:none;border:none;color:var(--muted);cursor:pointer;font-size:11px;padding:0 2px;opacity:0.6;line-height:1";
-  dismissBtn.onclick = (e) => { e.stopPropagation(); dismissMissingWarning(contactId); };
-  wrap.appendChild(dismissBtn);
-
-  return wrap;
-}
-
 /* ══════════════════════════════════════════
    CHAT SCROLL — stay at the bottom while images arrive late
    Images are decrypted and decoded AFTER renderMessages() has already scrolled to the bottom, so each
@@ -1317,18 +1275,16 @@ function renderMessages() {
   // filter out reaction messages — they render as overlays on their target bubbles
   const visible = msgs.filter(m => m.type !== "reaction");
 
-  const missingBanner = buildMissingBanner(state.currentChat);
-
+  // No "N messages not received yet" banner here any more: a per-device send-counter gap
+  // means nothing in a multi-device setup and read as an alarm. The per-device `missing`
+  // list still lives in the conversation details panel (ciDeviceBlock → DEVICES).
   if (!visible.length) {
-    if (missingBanner) container.appendChild(missingBanner);
     const empty = document.createElement("div");
     empty.style.cssText = "color:var(--muted);font-size:12px;text-align:center;margin-top:40px;letter-spacing:0.1em";
     empty.textContent = "no messages yet";
     container.appendChild(empty);
     return;
   }
-
-  if (missingBanner) container.appendChild(missingBanner);
 
   visible.forEach(m => {
     if (m.type === "system") {

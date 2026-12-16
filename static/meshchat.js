@@ -564,28 +564,6 @@ function reconcileMissingDevices(contact) {
   if (changed) saveDeviceRegistry();
 }
 
-// user-facing: called from the banner's dismiss (✕) button — see
-// buildMissingBanner in meshchat-gui.js. For the case reconciliation
-// above CAN'T fix: a gap that's genuinely permanent (the sender's local
-// retention is only the last 15 messages per contact — serialiseContacts()
-// — and there's no wire-level backfill request yet, see Roadmap.md), so
-// nothing will ever arrive to clear it automatically. This is explicitly
-// "stop warning me," not "these messages were found" — the banner's title
-// attribute says as much.
-function dismissMissingWarning(contactId) {
-  const devices = state.knownDevices[contactId];
-  if (!devices) return;
-  let changed = false;
-  for (const info of Object.values(devices)) {
-    if (Array.isArray(info.missing) && info.missing.length) { info.missing = []; changed = true; }
-  }
-  if (changed) {
-    saveDeviceRegistry();
-    mlog.info(`DEVICE     missing-message warning dismissed  contact=${pid(contactId)}`);
-    if (state.currentChat === contactId) renderMessages();
-  }
-}
-
 /* ══════════════════════════════════════════
    STORAGE
    Audio messages are stripped of their data
@@ -1035,6 +1013,16 @@ function loadDeviceRegistry() {
         // migrate pre-`missing` entries too — an older registry entry
         // simply has no gap tracking yet; start empty rather than guess.
         if (devs[devId] && !Array.isArray(devs[devId].missing)) devs[devId].missing = [];
+        // Older clients recorded 1..(first n seen − 1) as "missing" the first time a device
+        // was heard from mid-stream. Those were never real gaps — drop the run that starts
+        // at #1 (only a run anchored at 1 can be that artefact; later gaps stay).
+        const mm = devs[devId]?.missing;
+        if (mm && mm.includes(1)) {
+          const set = new Set(mm);
+          let k = 1;
+          while (set.has(k)) set.delete(k++);
+          devs[devId].missing = mm.filter(g => set.has(g));
+        }
       }
     }
     pruneDeviceRegistry();
@@ -1050,14 +1038,21 @@ function saveDeviceRegistry() { scheduleSettingsSave(); }
 // `n`, when provided, is the sender's per-(their device, us) send counter —
 // see nextSendCounter() below for the mirror-image local-send side.
 //
-// Beyond bookkeeping, a gap (n arriving ahead of prevLastN+1) is now
-// recorded into `missing` — the list of n's we know this device sent but
-// haven't seen — so the UI can surface "message #N not received yet"
-// (see renderMessages in meshchat-gui.js). This is purely a DISPLAY hint,
-// not a resend queue: there is no wire-level backfill request yet (see
-// Roadmap.md — folded into the future session-bootstrap/reset design
-// pass rather than freelanced here). `missing` is capped at 50 entries
+// Beyond bookkeeping, a gap BETWEEN two n's we actually saw is recorded into
+// `missing` — the n's this device sent that we know we skipped — and shown on
+// that device's row in the conversation details panel (ciDeviceBlock in
+// meshchat-gui.js). There is deliberately NO banner in the message list: a
+// per-device counter means little with several devices, and it read as an alarm.
+// This is purely a DISPLAY hint, not a resend queue: there is no wire-level
+// backfill request yet (see Roadmap.md). `missing` is capped at 50 entries
 // since it exists to inform a person, not to be exhaustive.
+//
+// The FIRST n we ever see from a device is the baseline, not a gap: everything
+// before it is history we never had (we joined late, the entry was created by a
+// hello with no n, the relay evicted it), not messages "not received yet".
+// Seeing [3,4,5,6,8] therefore misses only 7 — never 1 and 2. prevLastN === 0
+// means "no numeric n seen yet" (a device's first send counter is 1, and entries
+// created without an n also sit at 0), so it is the baseline test.
 // An out-of-order arrival (n <= prevLastN) clears that n from `missing`
 // if it was recorded, since the "missing" message just showed up late.
 function recordKnownDevice(identityId, deviceId, n, endpointId) {
@@ -1068,7 +1063,7 @@ function recordKnownDevice(identityId, deviceId, n, endpointId) {
   let missing = (existing && Array.isArray(existing.missing)) ? existing.missing.slice() : [];
   let lastN = prevLastN;
   if (typeof n === "number") {
-    if (n > prevLastN + 1) {
+    if (prevLastN > 0 && n > prevLastN + 1) {   // prevLastN === 0: first n ever seen → baseline, nothing before it is "missing"
       for (let g = prevLastN + 1; g < n; g++) if (!missing.includes(g)) missing.push(g);
       mlog.debug(`DEVICE     n gap  id=${pid(identityId)}  device=${pid(deviceId)}  expected=${prevLastN + 1}  got=${n}  missing=${missing.length}`);
     } else if (n <= prevLastN && missing.includes(n)) {
